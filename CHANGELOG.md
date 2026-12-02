@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.0 (2026-12-02)
 
 ### ✨ Features
 - Boxes and previews are drawn with [client-block-utils](https://github.com/presentkim-pm/client-block-utils) overlays,
