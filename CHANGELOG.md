@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### ✨ Features
+- Boxes and previews are drawn with [client-block-utils](https://github.com/presentkim-pm/client-block-utils) overlays,
+  so they are painted again when a chunk is sent again (moving away and back, changing worlds) or the real block
+  changes.
+- `SelectionVisualizeUtils::register(PluginBase)`: registers the listener that repaints them. Call it once from
+  `onEnable()`; without it boxes and previews still work but are not repainted.
+
+### 🔧 Internal
+- PHPStan level 9 with strict rules runs in CI before the tests.
+
 ## 2.0.0 (2026-11-27)
 
 The Poggit virion version for the original [pmmp/PocketMine-MP](https://github.com/pmmp/PocketMine-MP) 5.x is kept on the

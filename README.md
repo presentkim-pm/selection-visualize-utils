@@ -76,6 +76,20 @@ composer require presentkim/selection-visualize-utils
 
 All classes are in `kim\present\utils\selectionvisualize`.
 
+### Register once
+
+```php
+use kim\present\utils\selectionvisualize\SelectionVisualizeUtils;
+
+protected function onEnable() : void{
+    SelectionVisualizeUtils::register($this);
+}
+```
+
+Boxes and previews are shown with [client-block-utils][client-block-utils-url] overlays. Registering lets them be painted
+again when a chunk is sent again (moving away and back, changing worlds) or the real block changes. Without it they
+still work, but disappear on those events until you send them again.
+
 ### Show a selection
 
 ```php
@@ -191,6 +205,12 @@ https://github.com/user-attachments/assets/d53bf2b6-f334-45d9-a5b7-8288c079591f
 
 ## 📖 API reference
 
+### `SelectionVisualizeUtils`
+
+| Member                                           | Description                                                                                               |
+|--------------------------------------------------|-----------------------------------------------------------------------------------------------------------|
+| `static register(PluginBase $plugin) : void`     | Paint boxes and previews again after a chunk resend. Call once from `onEnable()`                         |
+
 ### `Selection`
 
 | Member                                           | Description                                                                                               |
@@ -225,10 +245,12 @@ https://github.com/user-attachments/assets/d53bf2b6-f334-45d9-a5b7-8288c079591f
 
 - **Slots** : each box needs a structure block position of its own in the player's view. Slots are allocated per player,
   per world and per (x, z) column, from the lowest Y up, and freed on `restoreFrom()` / `forget()` / `releaseAll()`.
-- **Weak references** : players and worlds are held in `WeakMap` / `WeakReference`. A player that leaves without
+- **Chunk resends** : with `SelectionVisualizeUtils::register()`, boxes and previews are painted again when the
+  player receives the chunk again or the real block changes, and kept while the player is in another world.
+- **Weak references** : players are held in `WeakMap`s. A player that leaves without
   `restoreFrom()` is freed when its object is garbage collected, but calling `releaseAll()` on quit frees it right away.
-- **World changes** : `restoreFrom()` and `clear()` send nothing if the player is no longer in the world the packets
-  were sent in; only the bookkeeping is dropped.
+- **World changes** : `restoreFrom()` and `clear()` send nothing if the player is no longer in the world the blocks
+  were shown in; only the bookkeeping is dropped.
 - **Delayed preview** : `show()` sends one tick later so the server's own block resync (after a click) cannot overwrite
   the fake blocks. `clear()` before that tick cancels the preview.
 
@@ -274,5 +296,7 @@ Distributed under the **MIT** License. See [LICENSE][license-url] for more infor
 [issues-url]: https://github.com/presentkim-pm/selection-visualize-utils/issues
 
 [legacy-url]: https://github.com/presentkim-pm/selection-visualize-utils/tree/legacy/pmmp-5.44
+
+[client-block-utils-url]: https://github.com/presentkim-pm/client-block-utils
 
 [axolotl-url]: https://github.com/axolotl-pm/PocketMine-MP
