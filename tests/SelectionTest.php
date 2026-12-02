@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace kim\present\utils\selectionvisualize\tests;
 
-use kim\present\utils\selectionvisualize\PacketDispatcher;
 use kim\present\utils\selectionvisualize\Selection;
 use kim\present\utils\selectionvisualize\SelectionBlockData;
+use kim\present\utils\selectionvisualize\SelectionVisualizeUtils;
 use PHPUnit\Framework\Attributes\CoversNothing;
+use PHPUnit\Framework\MockObject\Stub;
 use PHPUnit\Framework\TestCase;
 use pocketmine\math\Vector3;
+use pocketmine\network\mcpe\NetworkSession;
 use pocketmine\network\mcpe\protocol\BlockActorDataPacket;
+use pocketmine\network\mcpe\protocol\ClientboundPacket;
 use pocketmine\network\mcpe\protocol\UpdateBlockPacket;
 use pocketmine\player\Player;
 use pocketmine\world\World;
@@ -18,26 +21,56 @@ use RuntimeException;
 
 #[CoversNothing]
 final class SelectionTest extends TestCase{
-    /** @var list<array{Player, array}> */
+    /** @var list<array{Player, ClientboundPacket}> */
     private array $sent = [];
 
     protected function setUp() : void{
         $this->sent = [];
-        PacketDispatcher::setHandler(function(Player $p, array $packets) : void{
-            $this->sent[] = [$p, $packets];
+    }
+
+    private function mockPlayer() : TestPlayer&Stub{
+        $player = self::createStub(TestPlayer::class);
+        $session = self::createStub(NetworkSession::class);
+        $session->method('sendDataPacket')->willReturnCallback(function(ClientboundPacket $packet) use ($player) : bool{
+            $this->sent[] = [$player, $packet];
+            return true;
         });
+        $player->method('getNetworkSession')->willReturn($session);
+        return $player;
     }
 
-    protected function tearDown() : void{
-        PacketDispatcher::setHandler(null);
+    /** @return list<UpdateBlockPacket> structure block packets sent so far */
+    private function structures() : array{
+        $id = SelectionVisualizeUtils::getBlockNetworkId();
+        $packets = [];
+        foreach($this->sent as [, $packet]){
+            if($packet instanceof UpdateBlockPacket && $packet->blockRuntimeId === $id){
+                $packets[] = $packet;
+            }
+        }
+        return $packets;
     }
 
-    private function mockPlayer() : Player{
-        return $this->createStub(TestPlayer::class);
+    private function lastStructureY() : int{
+        $structures = $this->structures();
+        self::assertNotSame([], $structures);
+        return $structures[count($structures) - 1]->blockPosition->getY();
+    }
+
+    /** @return int number of real block (restore) packets sent so far */
+    private function restores() : int{
+        $count = 0;
+        foreach($this->sent as [, $packet]){
+            if($packet instanceof UpdateBlockPacket && $packet->blockRuntimeId === 5){
+                ++$count;
+            }
+        }
+        return $count;
     }
 
     private function world() : World{
-        $world = $this->createStub(World::class);
+        $world = self::createStub(World::class);
+        $world->method('isLoaded')->willReturn(true);
         $world->method('createBlockUpdatePackets')->willReturnCallback(
             fn(array $blocks) => [UpdateBlockPacket::create(
                 \pocketmine\network\mcpe\protocol\types\BlockPosition::fromVector3($blocks[0]), 5,
@@ -71,8 +104,8 @@ final class SelectionTest extends TestCase{
         $s->sendTo($player);
 
         self::assertTrue($s->hasViewer($player));
-        self::assertCount(1, $this->sent);
-        [$p, [$update, $actor]] = $this->sent[0];
+        self::assertCount(2, $this->sent);
+        [[$p, $update], [, $actor]] = $this->sent;
         self::assertSame($player, $p);
         self::assertInstanceOf(UpdateBlockPacket::class, $update);
         self::assertInstanceOf(BlockActorDataPacket::class, $actor);
@@ -97,18 +130,18 @@ final class SelectionTest extends TestCase{
         $b = new Selection(new Vector3(0, 80, 0), new Vector3(1, 81, 1));
         $a->sendTo($player);
         $b->sendTo($player);
-        self::assertSame(World::Y_MIN, $this->sent[0][1][0]->blockPosition->getY());
-        self::assertSame(World::Y_MIN + 1, $this->sent[1][1][0]->blockPosition->getY());
+        self::assertSame(World::Y_MIN, $this->structures()[0]->blockPosition->getY());
+        self::assertSame(World::Y_MIN + 1, $this->structures()[1]->blockPosition->getY());
 
         // resending reuses the freed slot after restore
         $a->sendTo($player);
-        self::assertSame(World::Y_MIN, $this->sent[3][1][0]->blockPosition->getY());
+        self::assertSame(World::Y_MIN, $this->lastStructureY());
 
         $a->restoreFrom($player);
         self::assertFalse($a->hasViewer($player));
         $c = new Selection(new Vector3(0, 90, 0), new Vector3(1, 91, 1));
         $c->sendTo($player);
-        self::assertSame(World::Y_MIN, end($this->sent)[1][0]->blockPosition->getY());
+        self::assertSame(World::Y_MIN, $this->lastStructureY());
     }
 
     public function testRestoreSendsRealBlock() : void{
@@ -117,10 +150,9 @@ final class SelectionTest extends TestCase{
         $s = new Selection(new Vector3(0, 70, 0), new Vector3(0, 70, 0));
         $s->sendTo($player);
         $s->restoreFrom($player);
-        self::assertCount(2, $this->sent);
-        self::assertInstanceOf(UpdateBlockPacket::class, $this->sent[1][1][0]);
+        self::assertSame(1, $this->restores());
         $s->restoreFrom($player);
-        self::assertCount(2, $this->sent);
+        self::assertSame(1, $this->restores());
     }
 
     public function testRestoreAfterWorldChangeOnlyReleasesSlot() : void{
@@ -135,12 +167,12 @@ final class SelectionTest extends TestCase{
         $s->sendTo($player);
         $current = $other;
         $s->restoreFrom($player);
-        self::assertCount(1, $this->sent, 'no restore packet for the other world');
+        self::assertSame(0, $this->restores(), 'no restore packet for the other world');
         self::assertFalse($s->hasViewer($player));
 
         $t = new Selection(new Vector3(0, 70, 0), new Vector3(0, 70, 0));
         $t->sendTo($player);
-        self::assertSame(World::Y_MIN, end($this->sent)[1][0]->blockPosition->getY(), 'slot was released');
+        self::assertSame(World::Y_MIN, $this->lastStructureY(), 'slot was released');
     }
 
     public function testSlotsAreSeparatePerWorld() : void{
@@ -156,7 +188,7 @@ final class SelectionTest extends TestCase{
         $a->sendTo($player);
         $current = $w2;
         $b->sendTo($player);
-        self::assertSame(World::Y_MIN, $this->sent[1][1][0]->blockPosition->getY());
+        self::assertSame(World::Y_MIN, $this->structures()[1]->blockPosition->getY());
     }
 
     public function testForgetAndReleaseAll() : void{
@@ -166,17 +198,17 @@ final class SelectionTest extends TestCase{
         $a->sendTo($player);
         $a->forget($player);
         self::assertFalse($a->hasViewer($player));
-        self::assertCount(1, $this->sent, 'forget sends nothing');
+        self::assertCount(2, $this->sent, 'forget sends nothing');
 
         $b = new Selection(new Vector3(0, 70, 0), new Vector3(0, 70, 0));
         $c = new Selection(new Vector3(0, 70, 0), new Vector3(0, 70, 0));
         $b->sendTo($player);
         $c->sendTo($player);
-        self::assertSame(World::Y_MIN + 1, end($this->sent)[1][0]->blockPosition->getY());
+        self::assertSame(World::Y_MIN + 1, $this->lastStructureY());
         Selection::releaseAll($player);
         $d = new Selection(new Vector3(0, 70, 0), new Vector3(0, 70, 0));
         $d->sendTo($player);
-        self::assertSame(World::Y_MIN, end($this->sent)[1][0]->blockPosition->getY());
+        self::assertSame(World::Y_MIN, $this->lastStructureY());
     }
 
     public function testNewPlayerObjectDoesNotInheritSlots() : void{
@@ -189,7 +221,7 @@ final class SelectionTest extends TestCase{
         $p2 = $this->player($world);
         $b = new Selection(new Vector3(0, 70, 0), new Vector3(0, 70, 0));
         $b->sendTo($p2);
-        self::assertSame(World::Y_MIN, end($this->sent)[1][0]->blockPosition->getY());
+        self::assertSame(World::Y_MIN, $this->lastStructureY());
     }
 
     public function testRestoreFromAll() : void{
@@ -202,7 +234,7 @@ final class SelectionTest extends TestCase{
         $s->restoreFromAll();
         self::assertFalse($s->hasViewer($p1));
         self::assertFalse($s->hasViewer($p2));
-        self::assertCount(4, $this->sent);
+        self::assertSame(2, $this->restores());
     }
 
     public function testSizeIsNotClamped() : void{
@@ -210,7 +242,9 @@ final class SelectionTest extends TestCase{
         $player = $this->player($world);
         $s = new Selection(new Vector3(0, 0, 0), new Vector3(200, 99, 63));
         $s->sendTo($player);
-        $nbt = $this->sent[0][1][1]->nbt->getRoot();
+        $actor = $this->sent[1][1];
+        self::assertInstanceOf(BlockActorDataPacket::class, $actor);
+        $nbt = $actor->nbt->getRoot();
         self::assertSame(201, $nbt->getInt('xStructureSize'));
         self::assertSame(100, $nbt->getInt('yStructureSize'));
         self::assertSame(64, $nbt->getInt('zStructureSize'));

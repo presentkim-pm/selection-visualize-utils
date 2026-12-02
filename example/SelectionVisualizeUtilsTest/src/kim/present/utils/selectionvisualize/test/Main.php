@@ -27,6 +27,7 @@ declare(strict_types=1);
 namespace kim\present\utils\selectionvisualize\test;
 
 use kim\present\utils\selectionvisualize\BlockPreview;
+use kim\present\utils\selectionvisualize\SelectionVisualizeUtils;
 use pocketmine\command\Command;
 use pocketmine\command\CommandSender;
 use pocketmine\player\Player;
@@ -43,6 +44,7 @@ final class Main extends PluginBase{
     }
 
     protected function onEnable() : void{
+        SelectionVisualizeUtils::register($this);
         BuildSessionManager::init($this);
         $this->blockPreview = new BlockPreview($this);
         $this->getServer()->getPluginManager()->registerEvents(new EventListener($this), $this);

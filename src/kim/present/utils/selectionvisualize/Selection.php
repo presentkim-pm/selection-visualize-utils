@@ -26,16 +26,14 @@ declare(strict_types=1);
 
 namespace kim\present\utils\selectionvisualize;
 
+use kim\present\clientblockutils\ClientBlockLayer;
+use kim\present\clientblockutils\ClientBlockOverlay;
+use kim\present\clientblockutils\ClientBlocks;
 use pocketmine\math\Vector3;
-use pocketmine\network\mcpe\protocol\BlockActorDataPacket;
-use pocketmine\network\mcpe\protocol\types\BlockPosition;
-use pocketmine\network\mcpe\protocol\types\CacheableNbt;
-use pocketmine\network\mcpe\protocol\UpdateBlockPacket;
 use pocketmine\player\Player;
 use pocketmine\world\World;
 use RuntimeException;
 use WeakMap;
-use WeakReference;
 
 use function floor;
 use function max;
@@ -46,7 +44,10 @@ use function min;
  * Each player gets at most one structure block per Selection; sending again replaces
  * that player's block and reuses the same slot (position is reallocated per player/world/column).
  *
- * Bookkeeping never keeps a Player alive (WeakMap / WeakReference), and slots are bound to the
+ * Call {@see SelectionVisualizeUtils::register()} once from the plugin's onEnable() so the blocks are painted again
+ * after a chunk resend.
+ *
+ * Bookkeeping never keeps a Player alive (WeakMap), and slots are bound to the
  * Player object itself, so a new Player can never inherit the slots of a previous one.
  * Players that leave without restoreFrom() should be passed to {@see Selection::releaseAll()} (or
  * {@see Selection::forget()}) to free their slots immediately; otherwise they are freed once the
@@ -60,14 +61,14 @@ final class Selection{
     /**
      * Used structure block slots ("x:y:z" keys) per player and per world.
      *
-     * @var WeakMap<Player, WeakMap<World, array<string, true>>>|null
+     * @var WeakMap<Player, SelectionSlots>|null
      */
     private static ?WeakMap $usedSlots = null;
 
     /**
-     * Per viewer: the block data and the world it was sent in.
+     * Per viewer: the block data and the overlay showing it, in the world it was sent in.
      *
-     * @var WeakMap<Player, array{SelectionBlockData, WeakReference<World>}>
+     * @var WeakMap<Player, array{SelectionBlockData, ClientBlockOverlay}>
      */
     private WeakMap $entries;
 
@@ -107,8 +108,8 @@ final class Selection{
      * and tile NBT are sent so the client shows the bounding box.
      *
      * @param Player $player Target to show the selection to.
-     * Side effects: sends UpdateBlockPacket and BlockActorDataPacket; registers
-     * this player as a viewer and allocates a Y slot for the structure block.
+     * Side effects: shows the structure block (with its tile NBT) on a client block overlay of the player, which
+     * paints it again when the chunk is resent; registers this player as a viewer and allocates a Y slot.
      *
      * @throws RuntimeException If every Y slot of the target column is already in use for this player.
      */
@@ -129,17 +130,10 @@ final class Selection{
         $data->setOffset(new Vector3(0, $min->y - $minY, 0));
         $data->setSize($max->subtractVector($min)->add(1, 1, 1));
 
-        $blockPos = BlockPosition::fromVector3($data->pos);
-        PacketDispatcher::send($player, [
-            UpdateBlockPacket::create($blockPos,
-                $data->networkId,
-                UpdateBlockPacket::FLAG_NETWORK,
-                UpdateBlockPacket::DATA_LAYER_NORMAL
-            ),
-            BlockActorDataPacket::create($blockPos, new CacheableNbt($data->tileNbt))
-        ]);
+        $overlay = ClientBlocks::forPlayer($player, $world);
+        $overlay->set($data->pos, SelectionVisualizeUtils::getBlock(), ClientBlockLayer::NORMAL, $data->tileNbt);
 
-        $this->entries[$player] = [$data, WeakReference::create($world)];
+        $this->entries[$player] = [$data, $overlay];
     }
 
     /**
@@ -158,16 +152,11 @@ final class Selection{
             return;
         }
 
-        [$data, $worldRef] = $this->entries[$player];
+        [$data, $overlay] = $this->entries[$player];
         unset($this->entries[$player]);
 
-        $pos = $data->pos;
-        self::releaseY($player, $worldRef, $pos);
-
-        $world = $worldRef->get();
-        if($world !== null && $player->isConnected() && $player->getWorld() === $world){
-            PacketDispatcher::send($player, $world->createBlockUpdatePackets([$pos]));
-        }
+        self::releaseY($player, $overlay->getWorld(), $data->pos);
+        $overlay->clear();
     }
 
     /**
@@ -179,9 +168,10 @@ final class Selection{
             return;
         }
 
-        [$data, $worldRef] = $this->entries[$player];
+        [$data, $overlay] = $this->entries[$player];
         unset($this->entries[$player]);
-        self::releaseY($player, $worldRef, $data->pos);
+        self::releaseY($player, $overlay->getWorld(), $data->pos);
+        $overlay->discard();
     }
 
     /**
@@ -232,13 +222,13 @@ final class Selection{
      */
     private static function allocateY(Player $player, World $world, int $x, int $z) : int{
         self::$usedSlots ??= new WeakMap();
-        $perWorld = self::$usedSlots[$player] ??= new WeakMap();
-        $used = $perWorld[$world] ?? [];
+        $slots = self::$usedSlots[$player] ??= new SelectionSlots();
+        $used = $slots->worlds[$world] ?? [];
         for($y = World::Y_MIN; $y < World::Y_MAX; ++$y){
             $key = self::slotKey($x, $y, $z);
             if(!isset($used[$key])){
                 $used[$key] = true;
-                $perWorld[$world] = $used;
+                $slots->worlds[$world] = $used;
                 return $y;
             }
         }
@@ -252,21 +242,17 @@ final class Selection{
         return "$x:$y:$z";
     }
 
-    /**
-     * @param WeakReference<World> $worldRef
-     */
-    private static function releaseY(Player $player, WeakReference $worldRef, Vector3 $pos) : void{
-        $world = $worldRef->get();
-        if($world === null || self::$usedSlots === null || !isset(self::$usedSlots[$player][$world])){
+    private static function releaseY(Player $player, World $world, Vector3 $pos) : void{
+        $slots = self::$usedSlots[$player] ?? null;
+        if($slots === null || !isset($slots->worlds[$world])){
             return;
         }
-        $perWorld = self::$usedSlots[$player];
-        $used = $perWorld[$world];
+        $used = $slots->worlds[$world];
         unset($used[self::slotKey((int) $pos->x, (int) $pos->y, (int) $pos->z)]);
         if($used === []){
-            unset($perWorld[$world]);
+            unset($slots->worlds[$world]);
         }else{
-            $perWorld[$world] = $used;
+            $slots->worlds[$world] = $used;
         }
     }
 }

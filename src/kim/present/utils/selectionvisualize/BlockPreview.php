@@ -26,24 +26,22 @@ declare(strict_types=1);
 
 namespace kim\present\utils\selectionvisualize;
 
-use pocketmine\block\Block;
-use pocketmine\block\VanillaBlocks;
-use pocketmine\math\Vector3;
-use pocketmine\network\mcpe\convert\TypeConverter;
+use kim\present\clientblockutils\ClientBlockLayer;
+use kim\present\clientblockutils\ClientBlockOverlay;
+use kim\present\clientblockutils\ClientBlocks;
 use pocketmine\network\mcpe\protocol\types\BlockPosition;
-use pocketmine\network\mcpe\protocol\UpdateBlockPacket;
 use pocketmine\player\Player;
 use pocketmine\plugin\PluginBase;
 use pocketmine\scheduler\ClosureTask;
-use pocketmine\world\World;
 use WeakMap;
-use WeakReference;
 
 /**
  * Renders a temporary block preview to a player by:
  * - faking the install blocks on the normal layer
  * - optionally overlaying a block on the liquid layer (PreviewEntry::$liquidBlock)
  * - delaying packets by one tick to avoid being overwritten by server sync
+ * - painting the blocks again when the chunk is resent (client block overlay, needs
+ *   {@see SelectionVisualizeUtils::register()})
  *
  * Typical usage:
  *
@@ -58,9 +56,9 @@ use WeakReference;
  */
 final class BlockPreview{
     /**
-     * Currently shown preview per player: the positions and the world they were sent in.
+     * Currently shown preview per player.
      *
-     * @var WeakMap<Player, array{BlockPosition[], WeakReference<World>, bool}>
+     * @var WeakMap<Player, ClientBlockOverlay>
      */
     private WeakMap $lastPreview;
 
@@ -98,7 +96,15 @@ final class BlockPreview{
      * @return BlockPosition[] Positions currently used to show the preview to this player.
      */
     public function getPreviewPositions(Player $player) : array{
-        return ($this->lastPreview[$player] ?? [[]])[0];
+        $overlay = $this->lastPreview[$player] ?? null;
+        if($overlay === null){
+            return [];
+        }
+        $positions = [];
+        foreach($overlay->getPositions() as $pos){
+            $positions[] = BlockPosition::fromVector3($pos);
+        }
+        return $positions;
     }
 
     /**
@@ -107,8 +113,8 @@ final class BlockPreview{
      * Behaviour:
      * - Cancels a preview that was requested with show() but not flushed yet.
      * - Restores the NORMAL data layer to the real world block at each previewed position and clears the
-     *   LIQUID data layer overlay (only if a liquid overlay was sent), but only if the player is still
-     *   in the world the preview was shown in; after a world change just the bookkeeping is dropped.
+     *   LIQUID data layer overlay where one was sent, but only if the player is still in the world the preview
+     *   was shown in; after a world change just the bookkeeping is dropped.
      * - Forgets the stored preview positions for this player.
      *
      * @param Player $player Target player to clear preview for.
@@ -117,34 +123,12 @@ final class BlockPreview{
         // A preview that was not flushed yet must never appear after clear()
         unset($this->pendingEntries[$player]);
 
-        if(!isset($this->lastPreview[$player])){
+        $overlay = $this->lastPreview[$player] ?? null;
+        if($overlay === null){
             return;
         }
-
-        [$positions, $worldRef, $hasLiquid] = $this->lastPreview[$player];
         unset($this->lastPreview[$player]);
-
-        $world = $worldRef->get();
-        if($positions === [] || $world === null || !$player->isConnected() || $player->getWorld() !== $world){
-            return;
-        }
-
-        $packets = [];
-        $blocks = [];
-        $airRuntimeId = $hasLiquid ? $this->getAirRuntimeId() : 0;
-        foreach($positions as $blockPosition){
-            if($hasLiquid){
-                $packets[] = UpdateBlockPacket::create(
-                    $blockPosition,
-                    $airRuntimeId,
-                    UpdateBlockPacket::FLAG_NETWORK,
-                    UpdateBlockPacket::DATA_LAYER_LIQUID
-                );
-            }
-
-            $blocks[] = new Vector3($blockPosition->getX(), $blockPosition->getY(), $blockPosition->getZ());
-        }
-        PacketDispatcher::send($player, [...$packets, ...$world->createBlockUpdatePackets($blocks)]);
+        $overlay->clear();
     }
 
     /**
@@ -205,60 +189,27 @@ final class BlockPreview{
     }
 
     /**
-     * Sends the collected preview packets for the given player.
+     * Shows the preview blocks to the given player.
      *
      * @param Player         $player  Target player.
      * @param PreviewEntry[] $entries Entries to render for this flush.
      */
     private function flush(Player $player, array $entries) : void{
-        $packets = [];
-        $positions = [];
-        $hasLiquid = false;
         $world = $player->getWorld();
+        $overlay = ClientBlocks::forPlayer($player, $world);
         foreach($entries as $entry){
             $pos = $entry->position;
             if($pos->getWorld() !== $world){
                 continue;
             }
-
-            $blockPosition = BlockPosition::fromVector3($pos);
-            $positions[] = $blockPosition;
-
-            $installRuntimeId = $this->getRuntimeIdFromBlock($entry->block);
-            $packets[] = UpdateBlockPacket::create(
-                $blockPosition,
-                $installRuntimeId,
-                UpdateBlockPacket::FLAG_NETWORK,
-                UpdateBlockPacket::DATA_LAYER_NORMAL
-            );
-
+            $overlay->set($pos, $entry->block);
             if($entry->liquidBlock !== null){
-                $hasLiquid = true;
-                $packets[] = UpdateBlockPacket::create(
-                    $blockPosition,
-                    $this->getRuntimeIdFromBlock($entry->liquidBlock),
-                    UpdateBlockPacket::FLAG_NETWORK,
-                    UpdateBlockPacket::DATA_LAYER_LIQUID
-                );
+                $overlay->set($pos, $entry->liquidBlock, ClientBlockLayer::LIQUID);
             }
         }
 
-        if($positions !== []){
-            $this->lastPreview[$player] = [$positions, WeakReference::create($world), $hasLiquid];
-            PacketDispatcher::send($player, $packets);
+        if(!$overlay->isEmpty()){
+            $this->lastPreview[$player] = $overlay;
         }
     }
-
-    private function getAirRuntimeId() : int{
-        /** @var int|null $runtimeId */
-        static $runtimeId = null;
-        return $runtimeId ??= $this->getRuntimeIdFromBlock(VanillaBlocks::AIR());
-    }
-
-    private function getRuntimeIdFromBlock(Block $block) : int{
-        return TypeConverter::getInstance()
-                            ->getBlockTranslator()
-                            ->internalIdToNetworkId($block->getStateId());
-    }
 }
-

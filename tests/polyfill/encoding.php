@@ -38,7 +38,10 @@ abstract class EncodingPolyfill{
             $bytes = $isFloat ? pack(self::TYPES[$m[2]][0], $args[0]) : substr(pack('P', $args[0]), 0, $size);
             return static::bigEndian() ? strrev($bytes) : $bytes;
         }
-        $bytes = (string) $args[0];
+        $bytes = $args[0];
+        if(!is_string($bytes)){
+            throw new \TypeError("Expected a byte string, got " . get_debug_type($bytes));
+        }
         if(strlen($bytes) < $size){
             throw new DataDecodeException("Not enough bytes");
         }
@@ -46,7 +49,11 @@ abstract class EncodingPolyfill{
         if(static::bigEndian()){
             $bytes = strrev($bytes);
         }
-        return unpack(self::TYPES[$m[2]][0], $bytes)[1];
+        $values = unpack(self::TYPES[$m[2]][0], $bytes);
+        if($values === false){
+            throw new DataDecodeException("Could not unpack " . $m[2]);
+        }
+        return $values[1];
     }
 }
 

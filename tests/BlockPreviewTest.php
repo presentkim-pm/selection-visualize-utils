@@ -5,11 +5,12 @@ declare(strict_types=1);
 namespace kim\present\utils\selectionvisualize\tests;
 
 use kim\present\utils\selectionvisualize\BlockPreview;
-use kim\present\utils\selectionvisualize\PacketDispatcher;
 use kim\present\utils\selectionvisualize\PreviewEntry;
 use PHPUnit\Framework\Attributes\CoversNothing;
 use PHPUnit\Framework\TestCase;
 use pocketmine\block\VanillaBlocks;
+use pocketmine\network\mcpe\NetworkSession;
+use pocketmine\network\mcpe\protocol\ClientboundPacket;
 use pocketmine\network\mcpe\protocol\UpdateBlockPacket;
 use pocketmine\player\Player;
 use pocketmine\plugin\PluginBase;
@@ -21,7 +22,7 @@ use pocketmine\world\World;
 
 #[CoversNothing]
 final class BlockPreviewTest extends TestCase{
-    /** @var list<array{Player, array}> */
+    /** @var list<array{Player, ClientboundPacket}> */
     private array $sent = [];
     /** @var ClosureTask[] */
     private array $tasks = [];
@@ -30,25 +31,18 @@ final class BlockPreviewTest extends TestCase{
     protected function setUp() : void{
         $this->sent = [];
         $this->tasks = [];
-        PacketDispatcher::setHandler(function(Player $p, array $packets) : void{
-            $this->sent[] = [$p, $packets];
-        });
-        $scheduler = $this->createStub(TaskScheduler::class);
+        $scheduler = self::createStub(TaskScheduler::class);
         $scheduler->method('scheduleDelayedTask')->willReturnCallback(function(ClosureTask $t){
             $this->tasks[] = $t;
-            return $this->createStub(TaskHandler::class);
+            return self::createStub(TaskHandler::class);
         });
-        $plugin = $this->createStub(PluginBase::class);
+        $plugin = self::createStub(PluginBase::class);
         $plugin->method('getScheduler')->willReturn($scheduler);
         $this->preview = new BlockPreview($plugin);
     }
 
-    protected function tearDown() : void{
-        PacketDispatcher::setHandler(null);
-    }
-
     private function world() : World{
-        $world = $this->createStub(World::class);
+        $world = self::createStub(World::class);
         $world->method('isLoaded')->willReturn(true);
         $world->method('createBlockUpdatePackets')->willReturnCallback(
             fn(array $b) => array_map(fn() => UpdateBlockPacket::create(
@@ -60,7 +54,13 @@ final class BlockPreviewTest extends TestCase{
     }
 
     private function player(World &$world) : Player{
-        $player = $this->createStub(TestPlayer::class);
+        $player = self::createStub(TestPlayer::class);
+        $session = self::createStub(NetworkSession::class);
+        $session->method('sendDataPacket')->willReturnCallback(function(ClientboundPacket $packet) use ($player) : bool{
+            $this->sent[] = [$player, $packet];
+            return true;
+        });
+        $player->method('getNetworkSession')->willReturn($session);
         $player->method('getWorld')->willReturnCallback(function() use (&$world){ return $world; });
         $player->method('isConnected')->willReturn(true);
         $player->method('isOnline')->willReturn(true);
@@ -83,7 +83,6 @@ final class BlockPreviewTest extends TestCase{
         self::assertSame([], $this->sent);
         $this->runTasks();
         self::assertCount(1, $this->sent);
-        self::assertCount(1, $this->sent[0][1]);
         self::assertCount(1, $this->preview->getPreviewPositions($player));
     }
 
@@ -118,7 +117,7 @@ final class BlockPreviewTest extends TestCase{
             new PreviewEntry(new Position(2, 2, 3, $world), VanillaBlocks::STONE(), VanillaBlocks::GLASS()),
         );
         $this->runTasks();
-        $layers = array_map(fn($p) => $p->dataLayerId, $this->sent[0][1]);
+        $layers = array_map(fn($sent) => $sent[1] instanceof UpdateBlockPacket ? $sent[1]->dataLayerId : -1, $this->sent);
         self::assertSame([0, 0, 1], $layers);
     }
 
@@ -128,8 +127,7 @@ final class BlockPreviewTest extends TestCase{
         $this->preview->show($player, new PreviewEntry(new Position(1, 2, 3, $world), VanillaBlocks::STONE()));
         $this->runTasks();
         $this->preview->clear($player);
-        self::assertCount(2, $this->sent);
-        self::assertCount(1, $this->sent[1][1], 'only the real block, no liquid clear without liquid overlay');
+        self::assertCount(2, $this->sent, 'only the real block, no liquid clear without liquid overlay');
         self::assertSame([], $this->preview->getPreviewPositions($player));
     }
 
